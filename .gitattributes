@@ -1,0 +1,2 @@
+C:/Users/job02/Q-A-System-about-Georeferenced-Multimedia/data/mapillary_muenster.geojson filter=lfs diff=lfs merge=lfs -text
+data/mapillary_muenster.geojson filter=lfs diff=lfs merge=lfs -text
