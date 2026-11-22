@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MuensterQuery",
+  "type": "object",
+  "required": ["language", "intent", "targets", "needs_clarification"],
+  "properties": {
+    "language": { "type": "string" },
+    "intent": {
+      "enum": ["retrieval", "description", "comparison", "aggregation", "out_of_scope"]
+    },
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["place"],
+        "properties": {
+          "place": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string" },
+              "type": { "enum": ["landmark", "district", "area", "route"] }
+            }
+          },
+          "time": {
+            "type": "object",
+            "properties": {
+              "from": { "type": ["string", "null"], "format": "date" },
+              "to": { "type": ["string", "null"], "format": "date" },
+              "months": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 1, "maximum": 12 }
+              }
+            }
+          },
+          "media_type": { "enum": ["image", "video", "any"] }
+        }
+      }
+    },
+    "aggregation": {
+      "type": "object",
+      "properties": {
+        "metric": { "enum": ["count", "top_n"] },
+        "group_by": { "type": "string" },
+        "n": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "user_need": { "type": ["string", "null"] },
+    "assessment_criteria": { "type": "array", "items": { "type": "string" } },
+    "needs_clarification": { "type": "boolean" },
+    "clarification_question": { "type": ["string", "null"] }
+  }
+}
