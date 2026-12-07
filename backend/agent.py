@@ -1,24 +1,40 @@
+import math
 import os
+import random
 from datetime import date
 from functools import lru_cache
 from typing import List, Optional, TypedDict
 
+import neo4j
+import requests
 from geopy.geocoders import Nominatim
 from langchain_core.messages import HumanMessage
 from langchain_core.output_parsers import StrOutputParser
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate, PromptTemplate
 from langchain_neo4j import GraphCypherQAChain, Neo4jGraph
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
+from shapely.geometry import Point, Polygon, shape
+from shapely.ops import transform
 
-graph = Neo4jGraph(
+
+class ReadOnlyNeo4jGraph(Neo4jGraph):
+    """Runs every query in a READ session, so the database rejects LLM-generated writes."""
+
+    def query(self, query, params=None, session_params=None):
+        session_params = {**(session_params or {}), "default_access_mode": neo4j.READ_ACCESS}
+        return super().query(query, params, session_params)
+
+
+graph = ReadOnlyNeo4jGraph(
     url=os.environ["NEO4J_URI"],
     username=os.environ["NEO4J_USER"],
     password=os.environ["NEO4J_PASSWORD"],
 )
 llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
 geocoder = Nominatim(user_agent="sis2026-qa-georeferenced-multimedia")
+MAPILLARY_TOKEN = os.getenv("MAPILLARY_TOKEN")
 
 
 # ---------------- State ----------------
@@ -47,6 +63,7 @@ class AgentState(TypedDict, total=False):
     filters: list
     media: list
     image_results: list
+    description: str
     comparison: str
     answer: str
 
@@ -79,7 +96,8 @@ def interpret_query(state: AgentState):
       says neighbourhood/Stadtteil/district, otherwise use place_name.)
     - place_name for any other named street, square or landmark (e.g. Prinzipalmarkt, Domplatz,
       Hauptbahnhof, Aasee, Lambertikirche), as it is called in Münster.
-      radius_m: ~100 for a building, 150-300 for a street or square, ~700 for the Aasee.
+      radius_m (only used if the place has no outline in OpenStreetMap): ~100 for a building,
+      150-300 for a street or square, ~700 for the Aasee.
 
     Time filters:
     - Months: summer = [6,7,8], winter = [12,1,2], Christmas market = [11,12].
@@ -95,67 +113,217 @@ def interpret_query(state: AgentState):
     return {
         "action": result.action,
         "media_action": result.media_action or "single",
-        "filters": [f.model_dump() | {"latitude": None, "longitude": None} for f in filters],
+        "filters": [f.model_dump() | {"latitude": None, "longitude": None, "outline": None} for f in filters],
     }
 
 
+CYPHER_PROMPT = PromptTemplate.from_template("""Write one read-only Cypher query for Neo4j 5 that answers the question.
+Use only the node labels, relationships and properties in the schema.
+
+Schema:
+{schema}
+
+Notes:
+- (:Image)-[:IN]->(:Neighbourhood)-[:PART_OF]->(:District)-[:PART_OF]->(:City {{name: 'Münster'}})
+- (:Image)-[:HAS_LOCATION]->(:Location) with a `point` property.
+- Neighbourhood = Stadtteil (e.g. 'Josef', 'Hiltrup-Mitte'); District = Stadtbezirk (e.g. 'Innenstadtring').
+  Match names case-insensitively: toLower(n.name) = toLower('...').
+- Image.captured_at is a DateTime: use i.captured_at.year, i.captured_at.month, date(i.captured_at).
+- Other Image properties: creator, make, model, camera_type, is_pano, sequence_id, traffic_signs (list of strings).
+- Return named columns, e.g. RETURN count(i) AS images.
+
+Examples:
+Question: How many images are there in Gievenbeck?
+Cypher: MATCH (i:Image)-[:IN]->(n:Neighbourhood) WHERE toLower(n.name) = 'gievenbeck' RETURN count(i) AS images
+Question: How many images were taken per year in the Altstadt?
+Cypher: MATCH (i:Image)-[:IN]->(:Neighbourhood)-[:PART_OF]->(d:District) WHERE toLower(d.name) = 'altstadt' RETURN i.captured_at.year AS year, count(i) AS images ORDER BY year
+Question: Which district has the most images?
+Cypher: MATCH (i:Image)-[:IN]->(:Neighbourhood)-[:PART_OF]->(d:District) RETURN d.name AS district, count(i) AS images ORDER BY images DESC LIMIT 1
+
+Return only the Cypher query, without explanations or code fences.
+Question: {question}""")
+
+# The graph runs queries in READ sessions, so LLM-written Cypher cannot change the data.
+cypher_chain = GraphCypherQAChain.from_llm(
+    llm=llm, graph=graph, cypher_prompt=CYPHER_PROMPT, validate_cypher=True,
+    top_k=50, verbose=True, allow_dangerous_requests=True,
+)
+
+
 def calculating(state: AgentState):
-    chain = GraphCypherQAChain.from_llm(llm=llm, graph=graph, verbose=True, allow_dangerous_requests=True)
-    return {"answer": chain.invoke({"query": state["query"]})["result"]}
+    return {"answer": cypher_chain.invoke({"query": state["query"]})["result"]}
 
 
 @lru_cache(maxsize=256)
 def geocode(place: str):
-    """Coordinates of a place in Münster via OpenStreetMap, or (None, None)."""
+    """Centre and OpenStreetMap outline (GeoJSON) of a place in Münster, or (None, None, None).
+
+    The outline is a polygon for buildings, squares and lakes, a line for streets and a point
+    for places OSM only knows as a single node.
+    """
     try:
-        location = geocoder.geocode(f"{place}, Münster",
+        location = geocoder.geocode(f"{place}, Münster", geometry="geojson",
                                     viewbox=[(51.84, 7.47), (52.06, 7.78)], bounded=True, timeout=5)
         if location:
-            return location.latitude, location.longitude
+            return location.latitude, location.longitude, location.raw.get("geojson")
     except Exception as e:
         print("geocoding failed:", e)
-    return None, None
+    return None, None, None
 
 
 def geocode_place(state: AgentState):
     filters = []
     for f in state["filters"]:
         if f["place_name"]:
-            f["latitude"], f["longitude"] = geocode(f["place_name"])
-            print(f"geocoded {f['place_name']} -> {f['latitude']}, {f['longitude']}")
+            f["latitude"], f["longitude"], f["outline"] = geocode(f["place_name"])
+            kind = f["outline"]["type"] if f["outline"] else "no outline"
+            print(f"geocoded {f['place_name']} -> {f['latitude']}, {f['longitude']} ({kind})")
         filters.append(f)
     return {"filters": filters}
 
 
-IMAGE_QUERY = """
+# Non-spatial filters plus an optional bounding box; distance to the outline and the
+# view direction are checked in Python, since Neo4j has no polygon functions.
+CANDIDATE_QUERY = """
 MATCH (i:Image)-[:IN]->(n:Neighbourhood)-[:PART_OF]->(d:District)
 MATCH (i)-[:HAS_LOCATION]->(l:Location)
-WITH i, n, d, CASE WHEN $lat IS NULL THEN null
-                   ELSE point.distance(l.point, point({latitude: $lat, longitude: $lon})) END AS dist
 WHERE ($district IS NULL OR toLower(d.name) = toLower($district))
   AND ($neighbourhood IS NULL OR toLower(n.name) = toLower($neighbourhood))
-  AND ($lat IS NULL OR dist <= $radius)
+  AND ($south IS NULL OR point.withinBBox(l.point, point({latitude: $south, longitude: $west}),
+                                                   point({latitude: $north, longitude: $east})))
   AND ($date_from IS NULL OR date(i.captured_at) >= date($date_from))
   AND ($date_to IS NULL OR date(i.captured_at) <= date($date_to))
   AND ($months IS NULL OR i.captured_at.month IN $months)
+WITH i, n, d, l ORDER BY rand() LIMIT $limit
 RETURN i.id AS id, toString(i.captured_at) AS date, n.name AS neighbourhood, d.name AS district,
-       i.thumb_1024_url AS url
-ORDER BY coalesce(dist, 0), i.captured_at DESC
-LIMIT 4
+       i.thumb_1024_url AS url, i.compass_angle AS compass_angle, coalesce(i.is_pano, false) AS is_pano,
+       i.sequence_id AS sequence_id, l.latitude AS lat, l.longitude AS lon
 """
+
+MAX_CANDIDATES = 10000   # safety cap; the Aasee bounding box holds ~4000 images
+MAX_OFF_ANGLE = 60      # a ~120° wide view cone; phone cameras see ~65-75°
+VIEW_RANGE_M = 150      # how far the view cone reaches
+OUTLINE_BUFFER_M = 50   # images this close to a polygon or street line count as "at" the place
+IMAGES_PER_GROUP = 4
+
+# Local metric coordinates around Münster (equirectangular, <1% error at city scale).
+LAT0, LON0 = 51.96, 7.63
+M_PER_DEG_LAT = 111_320
+M_PER_DEG_LON = 111_320 * math.cos(math.radians(LAT0))
+
+
+def to_metres(lon, lat, z=None):
+    return (lon - LON0) * M_PER_DEG_LON, (lat - LAT0) * M_PER_DEG_LAT
+
+
+def view_cone(camera: Point, compass_angle: float) -> Polygon:
+    """Sector the camera sees: ±MAX_OFF_ANGLE around the compass angle, VIEW_RANGE_M deep."""
+    arc = []
+    for step in range(-MAX_OFF_ANGLE, MAX_OFF_ANGLE + 1, 10):
+        a = math.radians(compass_angle + step)   # 0 = north, 90 = east
+        arc.append((camera.x + VIEW_RANGE_M * math.sin(a), camera.y + VIEW_RANGE_M * math.cos(a)))
+    return Polygon([(camera.x, camera.y), *arc])
+
+
+def faces_outline(img: dict, camera: Point, dist: float, outline) -> bool:
+    """Whether the place is likely in the photo: panorama, standing on/at it, or it lies in the view cone.
+    A compass angle of exactly 0 almost always means "unknown"."""
+    if img["is_pano"] or dist < 15:
+        return True
+    angle = img.get("compass_angle")
+    if not angle:
+        return False
+    return view_cone(camera, angle).intersects(outline)
+
+
+def pick_images(rows: list, outline, max_dist: float) -> list:
+    """One image per sequence, preferring images that face the place, then IMAGES_PER_GROUP of those.
+    Random otherwise, so the results are not consecutive frames of one drive."""
+    candidates = []
+    for img in rows:
+        if outline is None:
+            img["faces_place"] = None
+        else:
+            camera = Point(to_metres(img["lon"], img["lat"]))
+            dist = outline.distance(camera)
+            if dist > max_dist:
+                continue
+            img["faces_place"] = faces_outline(img, camera, dist, outline)
+        candidates.append(img)
+
+    random.shuffle(candidates)
+    candidates.sort(key=lambda img: img["faces_place"] is False)   # stable: facing first, else random
+    per_sequence = {}
+    for img in candidates:
+        per_sequence.setdefault(img["sequence_id"], img)
+    picked = list(per_sequence.values())[:IMAGES_PER_GROUP]   # dicts keep insertion order
+    for img in picked:
+        for key in ("lat", "lon", "sequence_id"):
+            img.pop(key, None)
+    return sorted(picked, key=lambda img: img["date"])
+
+
+def spatial_filter(f: dict):
+    """Outline in metres, maximum distance to it, and a lat/lon bounding box for the candidate query."""
+    if f.get("outline"):
+        outline = transform(to_metres, shape(f["outline"]))
+        max_dist = f["radius_m"] if outline.geom_type == "Point" else OUTLINE_BUFFER_M
+    elif f["latitude"] is not None:
+        outline = Point(to_metres(f["longitude"], f["latitude"]))
+        max_dist = f["radius_m"]
+    else:
+        return None, None, {"south": None, "west": None, "north": None, "east": None}
+    minx, miny, maxx, maxy = outline.bounds
+    bbox = {"south": (miny - max_dist) / M_PER_DEG_LAT + LAT0, "west": (minx - max_dist) / M_PER_DEG_LON + LON0,
+            "north": (maxy + max_dist) / M_PER_DEG_LAT + LAT0, "east": (maxx + max_dist) / M_PER_DEG_LON + LON0}
+    return outline, max_dist, bbox
+
+COMPASS = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"]
+
+
+def photo_caption(img: dict, place: Optional[str]) -> str:
+    """Short text put before each photo so the vision model knows when and where it looks."""
+    caption = f"Photo from {img['date'][:10]}"
+    if img.get("is_pano"):
+        caption += ", 360° panorama"
+    elif img.get("compass_angle"):
+        angle = img["compass_angle"]
+        caption += f", camera facing {COMPASS[round(angle / 45) % 8]} ({angle:.0f}°)"
+    if place and img.get("faces_place") is not None:
+        caption += f", {place} should be in view" if img["faces_place"] else f", {place} is probably not in view"
+    return caption + ":"
+
+
+def fresh_url(image: dict) -> Optional[str]:
+    """Mapillary thumbnail URLs are signed and expire; ask the API for a new one if we can."""
+    if not MAPILLARY_TOKEN:
+        return image["url"]
+    try:
+        r = requests.get(f"https://graph.mapillary.com/{image['id']}",
+                         params={"fields": "thumb_1024_url"},
+                         headers={"Authorization": f"OAuth {MAPILLARY_TOKEN}"}, timeout=10)
+        r.raise_for_status()
+        return r.json().get("thumb_1024_url") or image["url"]
+    except Exception as e:
+        print("mapillary url refresh failed:", e)
+        return image["url"]
 
 
 def retrieve_media(state: AgentState):
     media = []
     for f in state["filters"]:
+        outline, max_dist, bbox = spatial_filter(f)
         params = {
-            "district": f["district"], "neighbourhood": f["neighbourhood"],
-            "lat": f["latitude"], "lon": f["longitude"], "radius": f["radius_m"],
+            "district": f["district"], "neighbourhood": f["neighbourhood"], **bbox,
             "date_from": f["date_from"], "date_to": f["date_to"], "months": f["months"],
+            "limit": MAX_CANDIDATES,
         }
-        images = graph.query(IMAGE_QUERY, params)
-        print(f"{f['label']}: {len(images)} images", params)
-        media.append({"label": f["label"], "images": images})
+        rows = graph.query(CANDIDATE_QUERY, params)
+        images = pick_images(rows, outline, max_dist)
+        for img in images:
+            img["url"] = fresh_url(img)
+        print(f"{f['label']}: {len(images)} of {len(rows)} candidates", params, f"max_dist={max_dist}")
+        media.append({"label": f["label"], "place_name": f["place_name"], "images": images})
     return {"media": media}
 
 
@@ -167,11 +335,22 @@ def analyze_images(state: AgentState):
             continue
         content = [{"type": "text", "text": f"Photos of {group['label']}. Answer: {state['query']}"}]
         for img in group["images"]:
-            content.append({"type": "text", "text": f"Photo from {img['date'][:10]}:"})
+            content.append({"type": "text", "text": photo_caption(img, group.get("place_name"))})
             content.append({"type": "image_url", "image_url": {"url": img["url"]}})
-        response = llm.invoke([HumanMessage(content=content)])
-        results.append(f"{group['label']}: {response.text}")
+        try:
+            response = llm.invoke([HumanMessage(content=content)])
+            results.append(f"{group['label']}: {response.text}")
+        except Exception as e:  # e.g. an expired image URL the model cannot download
+            print(f"image analysis failed for {group['label']}:", e)
+            results.append(f"{group['label']}: the images could not be analyzed.")
     return {"image_results": results}
+
+
+def describe_media(state: AgentState):
+    description = ask("Summarize what these photo analyses show with respect to the question.\n"
+                      "Question: {q}\n\n{a}",
+                      q=state["query"], a="\n\n".join(state["image_results"]))
+    return {"description": description}
 
 
 def compare_media(state: AgentState):
@@ -186,7 +365,7 @@ def verbalize_results(state: AgentState):
     elif state["media_action"] == "compare":
         context = state["comparison"]
     else:
-        context = state["image_results"]
+        context = state["description"]
     answer = ask("Answer the question based only on the context.\nContext: {c}\nQuestion: {q}",
                  c=context, q=state["query"])
     return {"answer": answer}
@@ -218,6 +397,7 @@ workflow.add_node("calculating", calculating)
 workflow.add_node("geocode_place", geocode_place)
 workflow.add_node("retrieve_media", retrieve_media)
 workflow.add_node("analyze_images", analyze_images)
+workflow.add_node("describe_media", describe_media)
 workflow.add_node("compare_media", compare_media)
 workflow.add_node("verbalize_results", verbalize_results)
 
@@ -231,7 +411,8 @@ workflow.add_edge("geocode_place", "retrieve_media")
 workflow.add_conditional_edges("retrieve_media", select_media_action,
                                {"show_action": "verbalize_results", "analyze_action": "analyze_images"})
 workflow.add_conditional_edges("analyze_images", select_compare_action,
-                               {"compare_action": "compare_media", "single_action": "verbalize_results"})
+                               {"compare_action": "compare_media", "single_action": "describe_media"})
+workflow.add_edge("describe_media", "verbalize_results")
 workflow.add_edge("compare_media", "verbalize_results")
 workflow.add_edge("verbalize_results", END)
 

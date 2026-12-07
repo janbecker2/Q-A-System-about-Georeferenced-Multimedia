@@ -6,3 +6,6 @@ langgraph>=1.0
 langchain-openai>=1.0
 langchain-neo4j
 geopy>=2.4
+neo4j>=5
+requests>=2.31
+shapely>=2.0

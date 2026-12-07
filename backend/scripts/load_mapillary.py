@@ -13,7 +13,7 @@ Mapping of GeoJSON properties:
 Usage:
     pip install neo4j
     NEO4J_URI=bolt://localhost:7687 NEO4J_USER=neo4j NEO4J_PASSWORD=password123 \
-        python load_mapillary.py mapillary_muenster_signs.geojson
+        python load_mapillary.py mapillary_muenster.geojson
 
 The script uses MERGE everywhere, so it is safe to run it more than once.
 """

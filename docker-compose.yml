@@ -26,6 +26,7 @@ services:
       - NEO4J_USER=${NEO4J_USER}
       - NEO4J_PASSWORD=${NEO4J_PASSWORD}
       - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - MAPILLARY_TOKEN=${MAPILLARY_TOKEN:-}
     ports:
       - "5000:5000"
     depends_on:
@@ -51,7 +52,7 @@ services:
     volumes:
       - ./backend/scripts:/scripts:ro
       - ./data:/data:ro
-    command: ["python", "/scripts/load_mapillary.py", "/data/mapillary_muenster_signs.geojson"]
+    command: ["python", "/scripts/load_mapillary.py", "/data/mapillary_muenster.geojson"]
     depends_on:
       neo4j:
         condition: service_healthy
