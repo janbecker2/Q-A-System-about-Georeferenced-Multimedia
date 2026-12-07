@@ -1,2 +1,11 @@
-flask==3.0.3
-gunicorn==22.0.0
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+langchain>=1.0
+langchain-core>=1.0
+langgraph>=1.0
+langchain-openai>=1.0
+langchain-neo4j
+geopy>=2.4
+neo4j>=5
+requests>=2.31
+shapely>=2.0
