@@ -53,6 +53,7 @@ class Filter(BaseModel):
 class Interpretation(BaseModel):
     action: str                           # 'stats' or 'media'
     media_action: Optional[str] = None    # 'show', 'single' or 'compare'
+    media_type: str = "image"             # 'image', 'video' or 'both'
     filters: List[Filter] = []
 
 
@@ -60,6 +61,7 @@ class AgentState(TypedDict, total=False):
     query: str
     action: str
     media_action: str
+    media_type: str
     filters: list
     media: list
     image_results: list
@@ -76,8 +78,10 @@ def ask(template: str, **kwargs) -> str:
 # ---------------- Nodes ----------------
 
 def interpret_query(state: AgentState):
-    template = """Classify a question about street-level images of Münster.
-    action: 'stats' for counts/aggregations, 'media' if images must be shown or looked at.
+    template = """Classify a question about street-level images and YouTube videos of Münster.
+    action: 'stats' for counts/aggregations, 'media' if images or videos must be shown or looked at.
+    media_type: 'video' if the question asks for videos, 'both' if it asks for images and videos
+                (or for "media"), otherwise 'image'.
     media_action: 'show' (just show images), 'single' (describe one place/period),
                   'compare' (two or more places/periods; one filter per group).
 
@@ -113,6 +117,7 @@ def interpret_query(state: AgentState):
     return {
         "action": result.action,
         "media_action": result.media_action or "single",
+        "media_type": result.media_type if result.media_type in ("image", "video", "both") else "image",
         "filters": [f.model_dump() | {"latitude": None, "longitude": None, "outline": None} for f in filters],
     }
 
@@ -124,12 +129,17 @@ Schema:
 {schema}
 
 Notes:
-- (:Image)-[:IN]->(:Neighbourhood)-[:PART_OF]->(:District)-[:PART_OF]->(:City {{name: 'Münster'}})
-- (:Image)-[:HAS_LOCATION]->(:Location) with a `point` property.
+- Two kinds of media: (:Image) = Mapillary street-level photos, (:Video) = YouTube videos.
+  "images"/"photos" means Image, "videos" means Video, "media"/"items" without a type means both.
+- (:Image|Video)-[:IN]->(:Neighbourhood)-[:PART_OF]->(:District)-[:PART_OF]->(:City {{name: 'Münster'}})
+- (:Image|Video)-[:HAS_LOCATION]->(:Location) with a `point` property.
 - Neighbourhood = Stadtteil (e.g. 'Josef', 'Hiltrup-Mitte'); District = Stadtbezirk (e.g. 'Innenstadtring').
   Match names case-insensitively: toLower(n.name) = toLower('...').
-- Image.captured_at is a DateTime: use i.captured_at.year, i.captured_at.month, date(i.captured_at).
+- captured_at is a DateTime on both: use i.captured_at.year, i.captured_at.month, date(i.captured_at).
 - Other Image properties: creator, make, model, camera_type, is_pano, sequence_id, traffic_signs (list of strings).
+- Other Video properties: title, description, url, thumbnail, duration (a Duration: v.duration.seconds),
+  date_is_recording_date (if false, captured_at is the upload date, not the recording date).
+  Search video topics with toLower(v.title) CONTAINS '...' OR toLower(v.description) CONTAINS '...'.
 - Return named columns, e.g. RETURN count(i) AS images.
 
 Examples:
@@ -139,6 +149,12 @@ Question: How many images were taken per year in the Altstadt?
 Cypher: MATCH (i:Image)-[:IN]->(:Neighbourhood)-[:PART_OF]->(d:District) WHERE toLower(d.name) = 'altstadt' RETURN i.captured_at.year AS year, count(i) AS images ORDER BY year
 Question: Which district has the most images?
 Cypher: MATCH (i:Image)-[:IN]->(:Neighbourhood)-[:PART_OF]->(d:District) RETURN d.name AS district, count(i) AS images ORDER BY images DESC LIMIT 1
+Question: How many videos are there per district?
+Cypher: MATCH (v:Video)-[:IN]->(:Neighbourhood)-[:PART_OF]->(d:District) RETURN d.name AS district, count(v) AS videos ORDER BY videos DESC
+Question: Which videos in the Altstadt are about the Christmas market?
+Cypher: MATCH (v:Video)-[:IN]->(:Neighbourhood)-[:PART_OF]->(d:District) WHERE toLower(d.name) = 'altstadt' AND (toLower(v.title) CONTAINS 'weihnachtsmarkt' OR toLower(v.title) CONTAINS 'christmas market' OR toLower(v.description) CONTAINS 'weihnachtsmarkt') RETURN v.title AS title, v.url AS url, date(v.captured_at) AS date
+Question: How many images and videos are there in Josef?
+Cypher: MATCH (m)-[:IN]->(n:Neighbourhood) WHERE (m:Image OR m:Video) AND toLower(n.name) = 'josef' RETURN labels(m)[0] AS type, count(m) AS items
 
 Return only the Cypher query, without explanations or code fences.
 Question: {question}""")
@@ -309,7 +325,47 @@ def fresh_url(image: dict) -> Optional[str]:
         return image["url"]
 
 
+# There are only a few hundred videos, so the spatial check is done in Python on all of them.
+VIDEO_QUERY = """
+MATCH (v:Video)-[:IN]->(n:Neighbourhood)-[:PART_OF]->(d:District)
+MATCH (v)-[:HAS_LOCATION]->(l:Location)
+WHERE ($district IS NULL OR toLower(d.name) = toLower($district))
+  AND ($neighbourhood IS NULL OR toLower(n.name) = toLower($neighbourhood))
+  AND ($date_from IS NULL OR date(v.captured_at) >= date($date_from))
+  AND ($date_to IS NULL OR date(v.captured_at) <= date($date_to))
+  AND ($months IS NULL OR v.captured_at.month IN $months)
+RETURN v.id AS id, v.title AS title, v.description AS description, v.url AS url,
+       v.thumbnail AS thumbnail, toString(v.captured_at) AS date,
+       v.date_is_recording_date AS date_is_recording_date, v.duration.seconds AS duration_s,
+       n.name AS neighbourhood, d.name AS district, l.latitude AS lat, l.longitude AS lon
+"""
+
+# Video geotags are usually the place the uploader named, not where the camera stood,
+# so they get a wider buffer than photos and can also match by name.
+VIDEO_BUFFER_M = 500
+VIDEOS_PER_GROUP = 5
+
+
+def pick_videos(rows: list, place: Optional[str], outline) -> list:
+    """Videos at or near the place (or mentioning it by name), closest first; random within an area."""
+    picked = []
+    for v in rows:
+        dist = None
+        if outline is not None:
+            dist = outline.distance(Point(to_metres(v["lon"], v["lat"])))
+            text = f"{v['title']} {v['description']}".lower()
+            if dist > VIDEO_BUFFER_M and place.lower() not in text:
+                continue
+        picked.append((dist if dist is not None else random.random(), v))
+    picked.sort(key=lambda pair: pair[0])
+    videos = [v for _, v in picked[:VIDEOS_PER_GROUP]]
+    for v in videos:
+        v.pop("lat"); v.pop("lon")
+    return sorted(videos, key=lambda v: v["date"])
+
+
 def retrieve_media(state: AgentState):
+    media_type = state.get("media_type", "image")
     media = []
     for f in state["filters"]:
         outline, max_dist, bbox = spatial_filter(f)
@@ -318,36 +374,55 @@ def retrieve_media(state: AgentState):
             "date_from": f["date_from"], "date_to": f["date_to"], "months": f["months"],
             "limit": MAX_CANDIDATES,
         }
-        rows = graph.query(CANDIDATE_QUERY, params)
-        images = pick_images(rows, outline, max_dist)
-        for img in images:
-            img["url"] = fresh_url(img)
-        print(f"{f['label']}: {len(images)} of {len(rows)} candidates", params, f"max_dist={max_dist}")
-        media.append({"label": f["label"], "place_name": f["place_name"], "images": images})
+        images, videos = [], []
+        if media_type in ("image", "both"):
+            rows = graph.query(CANDIDATE_QUERY, params)
+            images = pick_images(rows, outline, max_dist)
+            for img in images:
+                img["url"] = fresh_url(img)
+            print(f"{f['label']}: {len(images)} of {len(rows)} image candidates", params, f"max_dist={max_dist}")
+        if media_type in ("video", "both"):
+            rows = graph.query(VIDEO_QUERY, {k: v for k, v in params.items() if k not in bbox and k != "limit"})
+            videos = pick_videos(rows, f["place_name"], outline)
+            print(f"{f['label']}: {len(videos)} of {len(rows)} video candidates")
+        media.append({"label": f["label"], "place_name": f["place_name"], "images": images, "videos": videos})
     return {"media": media}
+
+
+def video_caption(video: dict) -> str:
+    """Title, date and a bit of the description; the thumbnail follows as an image."""
+    kind = "recorded" if video.get("date_is_recording_date") else "uploaded"
+    caption = f"YouTube video '{video['title']}', {kind} {video['date'][:10]}"
+    if video.get("description"):
+        caption += f". Description: {video['description'][:300]}"
+    return caption + ". Thumbnail:"
 
 
 def analyze_images(state: AgentState):
     results = []
     for group in state["media"]:
-        if not group["images"]:
-            results.append(f"{group['label']}: no images found.")
+        videos = group.get("videos", [])
+        if not group["images"] and not videos:
+            results.append(f"{group['label']}: no images or videos found.")
             continue
-        content = [{"type": "text", "text": f"Photos of {group['label']}. Answer: {state['query']}"}]
+        content = [{"type": "text", "text": f"Photos and videos of {group['label']}. Answer: {state['query']}"}]
         for img in group["images"]:
             content.append({"type": "text", "text": photo_caption(img, group.get("place_name"))})
             content.append({"type": "image_url", "image_url": {"url": img["url"]}})
+        for video in videos:
+            content.append({"type": "text", "text": video_caption(video)})
+            content.append({"type": "image_url", "image_url": {"url": video["thumbnail"]}})
         try:
             response = llm.invoke([HumanMessage(content=content)])
             results.append(f"{group['label']}: {response.text}")
         except Exception as e:  # e.g. an expired image URL the model cannot download
             print(f"image analysis failed for {group['label']}:", e)
-            results.append(f"{group['label']}: the images could not be analyzed.")
+            results.append(f"{group['label']}: the media could not be analyzed.")
     return {"image_results": results}
 
 
 def describe_media(state: AgentState):
-    description = ask("Summarize what these photo analyses show with respect to the question.\n"
+    description = ask("Summarize what these photo and video analyses show with respect to the question.\n"
                       "Question: {q}\n\n{a}",
                       q=state["query"], a="\n\n".join(state["image_results"]))
     return {"description": description}
@@ -361,7 +436,13 @@ def compare_media(state: AgentState):
 
 def verbalize_results(state: AgentState):
     if state["media_action"] == "show":
-        context = [f"{g['label']}: {len(g['images'])} images found" for g in state["media"]]
+        context = []
+        for g in state["media"]:
+            videos = g.get("videos", [])
+            line = f"{g['label']}: {len(g['images'])} images and {len(videos)} videos found and shown to the user"
+            if videos:
+                line += ". Videos: " + "; ".join(v["title"] for v in videos)
+            context.append(line)
     elif state["media_action"] == "compare":
         context = state["comparison"]
     else:
