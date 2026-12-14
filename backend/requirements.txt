@@ -9,3 +9,11 @@ geopy>=2.4
 neo4j>=5
 requests>=2.31
 shapely>=2.0
+
+# ranking module
+numpy>=1.26
+pandas>=2.2
+geopandas>=1.0
+pyogrio>=0.9
+rank-bm25>=0.2.2
+sentence-transformers>=3.0
