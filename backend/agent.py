@@ -1,6 +1,7 @@
 import math
 import os
 import random
+import threading
 from datetime import date
 from functools import lru_cache
 from typing import List, Optional, TypedDict
@@ -54,6 +55,7 @@ class Interpretation(BaseModel):
     action: str                           # 'stats' or 'media'
     media_action: Optional[str] = None    # 'show', 'single' or 'compare'
     media_type: str = "image"             # 'image', 'video' or 'both'
+    topic: Optional[str] = None           # search keywords for videos, e.g. 'Lambertikirche Weihnachtsmarkt'
     filters: List[Filter] = []
 
 
@@ -62,6 +64,7 @@ class AgentState(TypedDict, total=False):
     action: str
     media_action: str
     media_type: str
+    topic: str
     filters: list
     media: list
     image_results: list
@@ -79,11 +82,20 @@ def ask(template: str, **kwargs) -> str:
 
 def interpret_query(state: AgentState):
     template = """Classify a question about street-level images and YouTube videos of Münster.
-    action: 'stats' for counts/aggregations, 'media' if images or videos must be shown or looked at.
+    action: 'stats' only for counts/aggregations over the image or video records themselves (how many,
+            when, by whom, which camera, which district has most). 'media' if images or videos must be
+            shown, or looked at to answer: what a place looks like or what is there, e.g. whether it is
+            busy, green, snowy, accessible (ramps, lifts, steps), has bike parking or construction work.
     media_type: 'video' if the question asks for videos, 'both' if it asks for images and videos
                 (or for "media"), otherwise 'image'.
-    media_action: 'show' (just show images), 'single' (describe one place/period),
-                  'compare' (two or more places/periods; one filter per group).
+    topic: a few search keywords for what the media should show: the place and the subject, without
+           words like "show", "video" or "Münster" (e.g. "Lambertikirche Weihnachtsmarkt", "Aasee Sonnenuntergang").
+    media_action: 'show' ONLY if the user just wants to see media and asks nothing about it
+                  ("show me photos of the Aasee", "videos of the Dom").
+                  'single' if the question has to be answered by looking at the media of one
+                  place/period: yes/no questions, "is/are/does/how/what ..." (e.g. "is the Hauptbahnhof
+                  accessible?", "how busy is the Prinzipalmarkt?"), also when it says "show me".
+                  'compare' for two or more places/periods (one filter per group).
 
     Location filters - set exactly ONE of district, neighbourhood or place_name per filter:
     - district if the question names one of these Stadtbezirke:
@@ -99,7 +111,8 @@ def interpret_query(state: AgentState):
       (Dom, Schloss, Hafen and Bahnhof are also landmarks: use neighbourhood only if the question
       says neighbourhood/Stadtteil/district, otherwise use place_name.)
     - place_name for any other named street, square or landmark (e.g. Prinzipalmarkt, Domplatz,
-      Hauptbahnhof, Aasee, Lambertikirche), as it is called in Münster.
+      Hauptbahnhof, Aasee, Lambertikirche), as it is called in Münster
+      ("train station" / "main station" = Hauptbahnhof).
       radius_m (only used if the place has no outline in OpenStreetMap): ~100 for a building,
       150-300 for a street or square, ~700 for the Aasee.
 
@@ -118,6 +131,7 @@ def interpret_query(state: AgentState):
         "action": result.action,
         "media_action": result.media_action or "single",
         "media_type": result.media_type if result.media_type in ("image", "video", "both") else "image",
+        "topic": (result.topic or "").strip(),
         "filters": [f.model_dump() | {"latitude": None, "longitude": None, "outline": None} for f in filters],
     }
 
@@ -345,16 +359,61 @@ RETURN v.id AS id, v.title AS title, v.description AS description, v.url AS url,
 VIDEO_BUFFER_M = 500
 VIDEOS_PER_GROUP = 5
 
+_ranking = None
+_ranking_lock = threading.Lock()
+
+
+def get_ranking():
+    """The ranking module, loaded on the first video question (reads the geojson files, builds the
+    BM25 index and the embeddings; the first load downloads the embedding model)."""
+    global _ranking
+    if _ranking is None:
+        with _ranking_lock:
+            if _ranking is None:
+                import ranking
+                ranking.load()          # data folder: DATA_DIR env var, else <repo>/data
+                _ranking = ranking
+    return _ranking
+
+
+def rank_videos(rows: list, text: str, f: dict, outline) -> list:
+    """Order the Neo4j candidates with the evaluated ranking (ranking.py): topic (BM25 + embeddings)
+    combined with distance to the place (hybrid_weighted), or topic only when there is no place."""
+    ranking = get_ranking()
+    if f["latitude"] is not None:
+        # radius: the place's extent plus the buffer for imprecise video geotags
+        minx, miny, maxx, maxy = outline.bounds
+        radius_km = (math.hypot(maxx - minx, maxy - miny) / 2 + max(f["radius_m"], VIDEO_BUFFER_M)) / 1000
+        ranked = ranking.rank_videos(text, f["latitude"], f["longitude"], radius_km,
+                                     method=ranking.DEFAULTS["video"]["method"],
+                                     alpha=ranking.DEFAULTS["video"]["alpha"], n=len(ranking.items))
+    else:
+        ranked = ranking.rank_videos(text, method="hybrid", n=len(ranking.items))
+    by_id = {v["id"]: v for v in rows}
+    videos = []
+    for vid, score in zip(ranked["id"], ranked["score"]):
+        if vid in by_id:                       # only candidates that pass the district/time filters
+            v = by_id[vid]
+            v["score"] = round(float(score), 3)
+            videos.append(v)
+            if len(videos) == VIDEOS_PER_GROUP:
+                break
+    for v in videos:
+        v.pop("lat", None)
+        v.pop("lon", None)
+    return videos
+
 
 def pick_videos(rows: list, place: Optional[str], outline) -> list:
-    """Videos at or near the place (or mentioning it by name), closest first; random within an area."""
+    """Fallback if the ranking cannot be loaded: videos at or near the place (or mentioning it by
+    name), closest first; random within an area."""
     picked = []
     for v in rows:
         dist = None
         if outline is not None:
             dist = outline.distance(Point(to_metres(v["lon"], v["lat"])))
-            text = f"{v['title']} {v['description']}".lower()
-            if dist > VIDEO_BUFFER_M and place.lower() not in text:
+            text = f"{v['title']} {v['description'] or ''}".lower()
+            if dist > VIDEO_BUFFER_M and not (place and place.lower() in text):
                 continue
         picked.append((dist if dist is not None else random.random(), v))
     picked.sort(key=lambda pair: pair[0])
@@ -383,8 +442,13 @@ def retrieve_media(state: AgentState):
             print(f"{f['label']}: {len(images)} of {len(rows)} image candidates", params, f"max_dist={max_dist}")
         if media_type in ("video", "both"):
             rows = graph.query(VIDEO_QUERY, {k: v for k, v in params.items() if k not in bbox and k != "limit"})
-            videos = pick_videos(rows, f["place_name"], outline)
-            print(f"{f['label']}: {len(videos)} of {len(rows)} video candidates")
+            text = state.get("topic") or f["place_name"] or state["query"]
+            try:
+                videos = rank_videos(rows, text, f, outline)
+            except Exception as e:
+                print("video ranking failed, falling back to distance:", e)
+                videos = pick_videos(rows, f["place_name"], outline)
+            print(f"{f['label']}: {len(videos)} of {len(rows)} video candidates, ranked for {text!r}")
         media.append({"label": f["label"], "place_name": f["place_name"], "images": images, "videos": videos})
     return {"media": media}
 
@@ -405,7 +469,11 @@ def analyze_images(state: AgentState):
         if not group["images"] and not videos:
             results.append(f"{group['label']}: no images or videos found.")
             continue
-        content = [{"type": "text", "text": f"Photos and videos of {group['label']}. Answer: {state['query']}"}]
+        content = [{"type": "text", "text": (
+            f"Photos and video thumbnails of {group['label']}. Question: {state['query']}\n"
+            "Answer only from what is visible in them (and the video titles/descriptions), not from "
+            "general knowledge. Name the concrete evidence, e.g. 'photo 2 shows a ramp at the entrance'. "
+            "If the media do not show what the question asks about, say so plainly.")}]
         for img in group["images"]:
             content.append({"type": "text", "text": photo_caption(img, group.get("place_name"))})
             content.append({"type": "image_url", "image_url": {"url": img["url"]}})
@@ -447,7 +515,9 @@ def verbalize_results(state: AgentState):
         context = state["comparison"]
     else:
         context = state["description"]
-    answer = ask("Answer the question based only on the context.\nContext: {c}\nQuestion: {q}",
+    answer = ask("Answer the question based only on the context, which describes the photos and videos shown "
+                 "to the user. Do not add general knowledge about the place. If the context cannot answer the "
+                 "question, say what the media do and do not show.\nContext: {c}\nQuestion: {q}",
                  c=context, q=state["query"])
     return {"answer": answer}
 

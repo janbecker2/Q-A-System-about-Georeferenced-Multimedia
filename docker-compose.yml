@@ -27,6 +27,10 @@ services:
       - NEO4J_PASSWORD=${NEO4J_PASSWORD}
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - MAPILLARY_TOKEN=${MAPILLARY_TOKEN:-}
+      - HF_HOME=/cache/huggingface
+    volumes:
+      - ./data:/data:ro              # geojson files for the video ranking (ranking.py)
+      - model_cache:/cache           # embedding model, so it is downloaded only once
     ports:
       - "5000:5000"
     depends_on:
@@ -59,3 +63,4 @@ services:
 
 volumes:
   neo4j_data:
+  model_cache:
