@@ -2,51 +2,86 @@
 <div class="application">
 
   <!--Map Background-->
-  <div id="map" class="map-container" aria-label="Map of Muenster"></div>
+  <div 
+    id="map" 
+    class="map-container" 
+    aria-label="Map of Muenster">
+  </div>
 
   <!--chat panel-->
   <aside class="chat-panel" aria-label="Chat Panel">
 
     <!--chat header-->
     <header class="chat-header">
-      <h1 class="chat-title">Georeferenced-Multimedia Search</h1>
+      <h1 class="chat-title">
+          Georeferenced-Multimedia Search
+      </h1>
       <p>Explore Muenster</p>
     </header>
 
     <!--conversation area-->
-    <section class="chat-messages" aria-label="Conversation">
+    <section 
+      #chatMessages
+      class="chat-messages" 
+      aria-label="Conversation">
 
-      <!--user message-->
-      <div class="message user-message">
-        <div class="message-bubble">
-          <p>Show me an image of the Altstadt in Münster and describe it.</p>
+      <!--welcome message-->
+      @if(messages.length ===0){
+        <div class="welcome-message">
+          <h2>Explore Muenster</h2>
+          <p>Ask me anything about Münster!</p>
         </div>
-      </div>
+      }
 
-      <!--assistant message-->
-      <div class="message assistant-message">
-        <div class="message-bubble">
-          <p>
-            The Altstadt (Old Town) of Münster is a historic area filled with charming cobblestone
-            streets, medieval architecture, and picturesque squares. It features landmarks such as
-            the Prinzipalmarkt, St. Paulus Cathedral, and the historic town hall. The area is known
-            for its vibrant atmosphere, with cafes, shops, and cultural events that attract both
-            locals and tourists.
-          </p>
-          <!-- Retrieved image from agent -->
-          <img class="result-image" src="images/altstadt.png" alt="Historic Altstadt in Münster" />
-          <!-- Image Description -->
-          <p class="image-description">
-            This image shows a paved street view of Münster's historic Prinzipalmarkt, leading
-            toward St. Lambert's Church. Several pedestrians and cyclists can be seen along the
-            street.
-          </p>
+      <!--Dynamic chat messages-->
+      @for(message of messages(); track message.id){
+        <div class="message"
+          [class.user-message]="message.role === 'user'"
+          [class.assistant-message]="message.role === 'assistant'">
+
+          <div class="message-bubble">
+            <!--Text response-->
+            <p class="message-content">
+              {{message.content}}
+            </p>
+
+            <!--agent response-->
+            @if(message.response?.action === 'media'){
+              @for(group of message.response?.media ?? []; track $index){
+                <div class="media-group">
+                  <h3>{{group.label}}</h3>
+                  <p class="media-content">{{group.images.length}} images found</p>
+
+                  <div class="image-gallery">
+                    @for(image of group.images; track image.id){
+                      <div class="image-card">
+                        <img
+                          class="result-image"
+                          [src]="image.url"
+                          alt="group.label"
+                          loading="lazy"
+                        />
+
+                        <div class="image-metadata">
+                          <p>Date: {{image.date | date:'dd MM yyyy'}}</p>
+                          <p>Neighbourhood: {{image.neighbourhood}}</p>
+                          <p>District: {{image.district}}</p>
+                        </div>
+                      </div>
+                    }
+                  </div>
+                </div>
+              }
+            }
+          </div>
         </div>
-      </div>
+      }
     </section>
 
     <!--input area-->
-    <section class="chat-input-area" aria-label="Input Area">
+    <section 
+      class="chat-input-area" 
+      aria-label="Input Area">
 
       <!--attachment button-->
       <button 
@@ -64,6 +99,8 @@
         class="question-input"
         placeholder="Type your question here..."
         aria-label="Type your question here"
+        [(ngModel)]="question"
+        keyup.enter="sendMessage()"
       />
 
       <!--microphone button-->
@@ -80,7 +117,9 @@
           type="button" 
           class="send-button" 
           aria-label="Send Question" 
-          title="Send Question">
+          title="Send Question"
+          (click)="sendMessage()"
+          [disabled]="!question.trim()">
         ↑
       </button>
     </section>
