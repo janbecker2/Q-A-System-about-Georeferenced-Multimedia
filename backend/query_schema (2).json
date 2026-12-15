@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MuensterQuery",
+  "type": "object",
+  "required": ["language", "intent", "route", "targets", "needs_clarification"],
+  "properties": {
+    "language": { "type": "string" },
+    "intent": {
+      "enum": ["retrieval", "description", "comparison", "aggregation", "out_of_scope"]
+    },
+    "route": {
+      "description": "Which branch of interpret_query to take",
+      "enum": ["geocode", "area", "stats", "reuse", "clarify", "none"]
+    },
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["place"],
+        "properties": {
+          "place": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string" },
+              "type": { "enum": ["landmark", "district", "area", "route"] }
+            }
+          },
+          "time": {
+            "type": "object",
+            "properties": {
+              "from": { "type": ["string", "null"], "format": "date" },
+              "to": { "type": ["string", "null"], "format": "date" },
+              "months": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 1, "maximum": 12 }
+              }
+            }
+          },
+          "media_type": { "enum": ["image", "video", "any"] },
+          "radius_m": { "type": "integer", "minimum": 10, "maximum": 5000, "default": 150 },
+          "text_query": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "aggregation": {
+      "type": "object",
+      "required": ["metric"],
+      "properties": {
+        "metric": { "enum": ["count", "top_n"] },
+        "group_by": { "type": "string" },
+        "n": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "top_k": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+    "prefer": {
+      "type": "array",
+      "items": { "enum": ["recent", "close", "facing_place", "visual_match", "text_match"] }
+    },
+    "user_need": { "type": ["string", "null"] },
+    "assessment_criteria": { "type": "array", "items": { "type": "string" } },
+    "needs_clarification": { "type": "boolean" },
+    "clarification_question": { "type": ["string", "null"] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "intent": { "const": "comparison" }, "needs_clarification": { "const": false } } },
+      "then": { "properties": { "targets": { "minItems": 2 } } }
+    },
+    {
+      "if": { "properties": { "intent": { "const": "aggregation" } } },
+      "then": { "required": ["aggregation"] }
+    },
+    {
+      "if": { "properties": { "needs_clarification": { "const": true } } },
+      "then": {
+        "required": ["clarification_question"],
+        "properties": { "clarification_question": { "type": "string" }, "route": { "const": "clarify" } }
+      }
+    }
+  ]
+}
